@@ -19,7 +19,7 @@ jobs:
           cp main.dart app/lib/main.dart
           rm -rf app/test
           cd app
-          flutter pub add http just_audio
+          flutter pub add http just_audio youtube_player_iframe shared_preferences
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' $M
           sed -i 's|android:label="sonorax"|android:label="SonoraX"|' $M
