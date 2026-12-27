@@ -1,223 +1,337 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
-import 'package:just_audio/just_audio.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:youtube_player_iframe/youtube_player_iframe.dart';
 
-const appName = 'SonoraX';
-const apiKey = String.fromEnvironment('AUDIUS_KEY');
-const base = 'https://api.audius.co/v1';
-const accent = Color(0xFFFF8A3D);
+const green = Color(0xFF1ED760);
+const card = Color(0xFF242424);
 
 void main() => runApp(MaterialApp(
-      title: appName,
+      title: 'SonoraX',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
-        colorSchemeSeed: accent,
+        colorSchemeSeed: green,
         scaffoldBackgroundColor: const Color(0xFF121212),
       ),
-      home: const HomePage(),
+      home: const Home(),
     ));
 
-class Track {
-  Track(this.id, this.title, this.artist, this.art);
-  final String id, title, artist;
-  final String? art;
-
-  factory Track.fromJson(Map<String, dynamic> j) => Track(
-        j['id'] as String,
-        j['title'] as String? ?? 'Sin título',
-        j['user']?['name'] as String? ?? 'Desconocido',
-        j['artwork']?['150x150'] as String?,
-      );
+class Song {
+  Song(this.id, this.title, this.artist, this.art);
+  final String id, title, artist, art;
 }
 
-class Artist {
-  Artist(this.id, this.name);
-  final String id, name;
-}
+String clean(String s) => s
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&amp;', '&');
 
-Future<List<dynamic>> getData(String path, [Map<String, String> q = const {}]) async {
-  final uri = Uri.parse('$base$path')
-      .replace(queryParameters: {...q, 'app_name': appName});
-  final res = await http.get(uri,
-      headers: apiKey.isEmpty ? null : {'x-api-key': apiKey});
-  if (res.statusCode != 200) throw Exception('Error ${res.statusCode}');
-  return jsonDecode(utf8.decode(res.bodyBytes))['data'] as List;
-}
-
-Future<List<Track>> getTracks(String path, [Map<String, String> q = const {}]) async =>
-    (await getData(path, q))
-        .where((j) => j['is_streamable'] != false)
-        .map((j) => Track.fromJson(j as Map<String, dynamic>))
-        .toList();
-
-Future<List<Artist>> searchArtists(String query) async =>
-    (await getData('/users/search', {'query': query}))
-        .map((j) => Artist(j['id'] as String, j['name'] as String? ?? ''))
-        .toList();
-
-Widget cover(Track t) {
-  const empty = SizedBox(width: 52, height: 52, child: Icon(Icons.music_note));
-  if (t.art == null) return empty;
-  return ClipRRect(
-    borderRadius: BorderRadius.circular(8),
-    child: Image.network(t.art!,
-        width: 52, height: 52, fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => empty),
-  );
-}
-
-class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+class Home extends StatefulWidget {
+  const Home({super.key});
   @override
-  State<HomePage> createState() => _HomePageState();
+  State<Home> createState() => _HomeState();
 }
 
-class _HomePageState extends State<HomePage> {
-  final player = AudioPlayer();
-  final recent = <Track>[];
-  final trending = getTracks('/tracks/trending');
-  Future<List<Track>>? results;
-  Future<List<Artist>>? artists;
-  Track? current;
+class _HomeState extends State<Home> with WidgetsBindingObserver {
+  final keyInput = TextEditingController();
+  final searchInput = TextEditingController();
+  final recent = <Song>[];
+  String? apiKey;
+  Future<List<Song>>? popular, results;
+  YoutubePlayerController? player;
+  Song? current;
   int tab = 0;
 
-  Future<void> play(Track t) async {
-    setState(() {
-      current = t;
-      recent.removeWhere((x) => x.id == t.id);
-      recent.insert(0, t);
-    });
-    try {
-      await player.setUrl('$base/tracks/${t.id}/stream?app_name=$appName');
-      player.play();
-    } on PlayerInterruptedException {
-      // Se eligió otra canción mientras cargaba.
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('No se pudo reproducir. Prueba otra canción.')));
-    }
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    SharedPreferences.getInstance()
+        .then((p) => useKey(p.getString('key') ?? ''));
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) player?.pauseVideo();
   }
 
   @override
   void dispose() {
-    player.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    player?.close();
     super.dispose();
   }
 
-  Widget songTile(Track t) => ListTile(
-        leading: cover(t),
-        title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(t.artist),
-        selected: t.id == current?.id,
-        onTap: () => play(t),
+  void useKey(String key) {
+    if (!mounted) return;
+    setState(() {
+      apiKey = key;
+      if (key.isNotEmpty) popular = loadPopular();
+    });
+  }
+
+  Future<void> saveKey(String key) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('key', key);
+    results = null;
+    useKey(key);
+  }
+
+  Future<List<Song>> api(String path, Map<String, String> q) async {
+    final uri = Uri.https('www.googleapis.com', '/youtube/v3/$path',
+        {...q, 'part': 'snippet', 'maxResults': '25', 'key': apiKey!});
+    final res = await http.get(uri);
+    final body = jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode != 200) {
+      throw body['error']?['message'] ?? 'Error ${res.statusCode}';
+    }
+    return [
+      for (final v in body['items'] as List)
+        Song(
+          v['id'] is String ? v['id'] : v['id']['videoId'],
+          clean(v['snippet']['title']),
+          clean(v['snippet']['channelTitle']).replaceAll(' - Topic', ''),
+          v['snippet']['thumbnails']['medium']['url'],
+        )
+    ];
+  }
+
+  Future<List<Song>> loadPopular() async {
+    const q = {'chart': 'mostPopular', 'videoCategoryId': '10'};
+    try {
+      return await api('videos', {...q, 'regionCode': 'VE'});
+    } catch (_) {
+      return api('videos', q);
+    }
+  }
+
+  void search(String text) {
+    if (text.trim().isEmpty) return;
+    searchInput.text = text;
+    setState(() {
+      tab = 1;
+      results = api('search', {
+        'q': text.trim(),
+        'type': 'video',
+        'videoCategoryId': '10',
+        'videoEmbeddable': 'true',
+      });
+    });
+  }
+
+  void play(Song s) {
+    setState(() {
+      current = s;
+      recent.removeWhere((x) => x.id == s.id);
+      recent.insert(0, s);
+      if (player == null) {
+        player = YoutubePlayerController.fromVideoId(
+          videoId: s.id,
+          autoPlay: true,
+          params: const YoutubePlayerParams(showFullscreenButton: false),
+        );
+      } else {
+        player!.loadVideoById(videoId: s.id);
+      }
+    });
+  }
+
+  Widget picture(String url, double size) => ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Image.network(url,
+            width: size, height: size, fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => SizedBox(
+                width: size, height: size, child: const Icon(Icons.music_note))),
       );
 
-  Widget songs(Future<List<Track>> future) => FutureBuilder<List<Track>>(
-        future: future,
+  Widget tile(Song s) => ListTile(
+        leading: picture(s.art, 52),
+        title: Text(s.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: s.id == current?.id ? green : null)),
+        subtitle: Text(s.artist, maxLines: 1),
+        onTap: () => play(s),
+      );
+
+  Widget load(Future<List<Song>>? f, Widget Function(List<Song>) show) =>
+      FutureBuilder<List<Song>>(
+        future: f,
         builder: (_, snap) {
           if (snap.connectionState != ConnectionState.done) {
-            return const Center(child: CircularProgressIndicator());
+            return const Padding(
+                padding: EdgeInsets.all(32),
+                child: Center(child: CircularProgressIndicator()));
           }
           if (snap.hasError) {
-            return const Center(child: Text('No se pudo cargar. Revisa tu conexión.'));
+            return Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text('No se pudo cargar: ${snap.error}'));
           }
-          if (snap.data!.isEmpty) return const Center(child: Text('Sin resultados'));
-          return ListView(children: snap.data!.map(songTile).toList());
+          if (snap.data!.isEmpty) {
+            return const Center(child: Text('Sin resultados'));
+          }
+          return show(snap.data!);
         },
       );
+
+  Widget heading(String t) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 24, 16, 12),
+        child: Text(t,
+            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+      );
+
+  Widget carousel(List<Song> songs) => SizedBox(
+        height: 200,
+        child: ListView(scrollDirection: Axis.horizontal, children: [
+          for (final s in songs)
+            GestureDetector(
+              onTap: () => play(s),
+              child: Container(
+                width: 140,
+                margin: const EdgeInsets.only(left: 16),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      picture(s.art, 140),
+                      const SizedBox(height: 8),
+                      Text(s.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                    ]),
+              ),
+            ),
+        ]),
+      );
+
+  Widget homeTab() => ListView(children: [
+        heading('Tus artistas'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: GridView.count(
+            crossAxisCount: 2,
+            childAspectRatio: 3,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            children: [
+              for (final a in ['Anuel AA', 'Daddy Yankee', 'Bad Bunny', 'Karol G'])
+                Material(
+                  color: card,
+                  borderRadius: BorderRadius.circular(6),
+                  child: InkWell(
+                    onTap: () => search(a),
+                    child: Center(
+                        child: Text(a,
+                            style: const TextStyle(fontWeight: FontWeight.bold))),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        heading('Popular ahora'),
+        load(popular, carousel),
+      ]);
 
   Widget searchTab() => Column(children: [
         Padding(
           padding: const EdgeInsets.all(16),
           child: TextField(
+            controller: searchInput,
             textInputAction: TextInputAction.search,
+            style: const TextStyle(color: Colors.black),
             decoration: const InputDecoration(
-              hintText: 'Canciones o artistas',
-              prefixIcon: Icon(Icons.search),
+              filled: true,
+              fillColor: Colors.white,
+              hintText: '¿Qué quieres escuchar?',
+              hintStyle: TextStyle(color: Colors.black54),
+              prefixIcon: Icon(Icons.search, color: Colors.black),
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (q) {
-              if (q.trim().isEmpty) return;
-              setState(() {
-                results = getTracks('/tracks/search', {'query': q.trim()});
-                artists = searchArtists(q.trim());
-              });
-            },
+            onSubmitted: search,
           ),
         ),
-        if (artists != null)
-          FutureBuilder<List<Artist>>(
-            future: artists,
-            builder: (_, snap) => SizedBox(
-              height: 48,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [
-                  for (final a in snap.data ?? <Artist>[])
-                    Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: ActionChip(
-                        avatar: const Icon(Icons.person),
-                        label: Text(a.name),
-                        onPressed: () => setState(() {
-                          results = getTracks('/users/${a.id}/tracks');
-                        }),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
         Expanded(
           child: results == null
-              ? const Center(child: Text('Busca tu música'))
-              : songs(results!),
+              ? const Center(child: Text('Busca un artista o una canción'))
+              : load(results,
+                  (songs) => ListView(children: songs.map(tile).toList())),
         ),
       ]);
 
-  Widget miniPlayer(Track t) => ListTile(
-        tileColor: const Color(0xFF282828),
-        leading: cover(t),
-        title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text(t.artist),
-        trailing: StreamBuilder<PlayerState>(
-          stream: player.playerStateStream,
-          builder: (_, snap) {
-            final done = snap.data?.processingState == ProcessingState.completed;
-            final playing = (snap.data?.playing ?? false) && !done;
-            return IconButton(
-              tooltip: playing ? 'Pausar' : 'Reproducir',
-              icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+  Widget keyScreen() => Scaffold(
+        body: SafeArea(
+          child: ListView(padding: const EdgeInsets.all(24), children: [
+            const Text('SonoraX', style: TextStyle(fontSize: 32, color: green)),
+            const SizedBox(height: 16),
+            const Text('Pega tu clave de YouTube. Se guarda solo en este teléfono.'),
+            const SizedBox(height: 16),
+            TextField(
+                controller: keyInput,
+                decoration: const InputDecoration(
+                    labelText: 'Clave', border: OutlineInputBorder())),
+            const SizedBox(height: 16),
+            FilledButton(
               onPressed: () {
-                if (playing) {
-                  player.pause();
-                } else {
-                  if (done) player.seek(Duration.zero);
-                  player.play();
-                }
+                final k = keyInput.text.trim();
+                if (k.isNotEmpty) saveKey(k);
               },
-            );
-          },
+              child: const Text('Guardar'),
+            ),
+          ]),
         ),
       );
 
   @override
   Widget build(BuildContext context) {
+    if (apiKey == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (apiKey!.isEmpty) return keyScreen();
     return Scaffold(
-      appBar: AppBar(title: Text(['SonoraX', 'Buscar', 'Tu biblioteca'][tab])),
+      resizeToAvoidBottomInset: false,
+      appBar: AppBar(
+        title: Text(['SonoraX', 'Buscar', 'Tu biblioteca'][tab]),
+        actions: [
+          IconButton(
+              tooltip: 'Cambiar clave',
+              icon: const Icon(Icons.key),
+              onPressed: () {
+                player?.pauseVideo();
+                saveKey('');
+              }),
+        ],
+      ),
       body: [
-        songs(trending),
+        homeTab(),
         searchTab(),
         recent.isEmpty
             ? const Center(child: Text('Aquí verás lo que escuches'))
-            : ListView(children: recent.map(songTile).toList()),
+            : ListView(children: recent.map(tile).toList()),
       ][tab],
       bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
-        if (current != null) miniPlayer(current!),
+        if (player != null) ...[
+          YoutubePlayer(controller: player!, aspectRatio: 16 / 9),
+          ListTile(
+            tileColor: card,
+            title: Text(current!.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(current!.artist, maxLines: 1),
+            trailing: YoutubeValueBuilder(
+              controller: player,
+              builder: (_, value) {
+                final playing = value.playerState == PlayerState.playing;
+                return IconButton(
+                  tooltip: playing ? 'Pausar' : 'Reproducir',
+                  icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                  onPressed: () =>
+                      playing ? player!.pauseVideo() : player!.playVideo(),
+                );
+              },
+            ),
+          ),
+        ],
         NavigationBar(
           selectedIndex: tab,
           onDestinationSelected: (i) => setState(() => tab = i),
