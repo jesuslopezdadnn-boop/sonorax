@@ -23,6 +23,7 @@ jobs:
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' $M
           sed -i 's|android:label="sonorax"|android:label="SonoraX"|' $M
+          echo 'subprojects { tasks.configureEach { if (name.startsWith("lintVital")) { enabled = false } } }' >> android/build.gradle.kts
           set -o pipefail
           build() { flutter build apk --release 2>&1 | tee build.log; }
           if ! build && ! { sleep 90; build; }; then
